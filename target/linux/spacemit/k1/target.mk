@@ -1,6 +1,6 @@
 SUBTARGET:=k1
 BOARDNAME:=SpacemiT K1
-CPU_TYPE:=generic
+CPU_TYPE:=rva22u64
 KERNELNAME:=Image dtbs
 
 define Target/Description
