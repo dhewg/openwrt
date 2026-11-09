@@ -17,7 +17,8 @@
 	};
 };
 
-&nand {
+&flash {
+	compatible = "spi-nand";
 	status = "okay";
 	econet,bmt;
 
