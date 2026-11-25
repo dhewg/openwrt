@@ -1,0 +1,30 @@
+From 659cfb402c97a03cd144f9c50420b85a076acc4f Mon Sep 17 00:00:00 2001
+From: Jonas Lochmann <openwrt@jonaslochmann.de>
+Date: Mon, 29 Dec 2025 01:00:00 +0100
+Subject: [PATCH] lib/ubus.c: always permit ubus_rpc_session
+
+This is analog to the ucode integration implementation from rpcd and
+permits using the ubus interface using the web interface.
+
+Signed-off-by: Jonas Lochmann <openwrt@jonaslochmann.de>
+---
+ lib/ubus.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+--- a/lib/ubus.c
++++ b/lib/ubus.c
+@@ -2482,8 +2482,13 @@ uc_ubus_object_call_args(struct ubus_obj
+ 		}
+ 
+ 		/* named argument not found in policy */
+-		if (!found)
++		if (!found) {
++			/* allow special ubus_rpc_session argument */
++			if (!strcmp("ubus_rpc_session", (char *)hdr->name) && blob_id(attr) == BLOBMSG_TYPE_STRING)
++				continue;
++
+ 			goto inval;
++		}
+ 	}
+ 
+ 	*res = blob_array_to_ucv(uuobj->vm, blob_data(msg), blob_len(msg), true);
