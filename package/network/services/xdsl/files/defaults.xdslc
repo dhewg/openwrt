@@ -1,0 +1,24 @@
+#!/bin/sh
+
+# xdslc default config
+uci -q get network.dsl || uci -q batch <<EOF
+	set network.dsl='dsl'
+	set network.dsl.vid='0'
+	set network.dsl.bitswap='1'
+	set network.dsl.sra='0'
+	set network.dsl.vpi='8'
+	set network.dsl.vci='35'
+	set network.dsl.encap='llc'
+	set network.dsl.link='eoa'
+EOF
+
+# unmanaged xdsl interface
+uci -q get network.xdsl || uci -q batch <<EOF
+	set network.xdsl='interface'
+	set network.xdsl.description='xDSL Co-SoC'
+	set network.xdsl.device='lan0'
+EOF
+
+uci -q commit network
+
+exit 0
