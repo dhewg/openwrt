@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/root_dev.h>
 #include <linux/slab.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
@@ -21,118 +22,161 @@
 
 #include "mtdsplit.h"
 
-#define TRX_MAGIC   0x30524448  /* "HDR0" */
+#define TRX_MAGIC   0x32524448  /* "HDR2" */
 
 struct trx_header {
-	__le32 magic;
-	__le32 len;
-	__le32 crc32;
-	__le32 flag_version;
-	__le32 offset[4];
-};
+	uint32_t magic;
+	uint32_t header_len;
+	uint32_t total_len;
+	uint32_t crc32;
+	char     version[32];
+	char     customer_ver[32];
+	uint32_t kernel_len;
+	uint32_t rootfs_len;
+	uint32_t romfile_len;
+	char     model[32];
+	uint32_t load_addr;
+	char     reserved[128];
+} __attribute__((packed));
 
-static int
-read_trx_header(struct mtd_info *mtd, size_t offset,
-		   struct trx_header *header)
-{
-	size_t header_len;
+struct boot_info {
+	struct {
+		uint8_t committed;
+		uint8_t active;
+		uint8_t valid;
+	} image[2];
+	uint8_t active_flag;
+	uint8_t csum;
+} __attribute__((packed));
+
+static int trx_read(struct mtd_info *mtd, void *data, size_t len) {
 	size_t retlen;
 	int ret;
 
-	header_len = sizeof(*header);
-	ret = mtd_read(mtd, offset, header_len, &retlen,
-		       (unsigned char *) header);
+	ret = mtd_read(mtd, 0, len, &retlen, (u_char *) data);
 	if (ret) {
-		pr_debug("read error in \"%s\"\n", mtd->name);
+		pr_err("read error in \"%s\"\n", mtd->name);
 		return ret;
 	}
 
-	if (retlen != header_len) {
-		pr_debug("short read in \"%s\"\n", mtd->name);
+	if (retlen != len) {
+		pr_err("short read in \"%s\"\n", mtd->name);
 		return -EIO;
 	}
 
 	return 0;
 }
 
-static int
-mtdsplit_parse_trx(struct mtd_info *master,
-		   const struct mtd_partition **pparts,
-		   struct mtd_part_parser_data *data)
-{
+static uint8_t trx_csum(void *buf, size_t len) {
+	size_t i;
+	uint8_t sum = 0;
+	uint8_t *b = buf;
+
+	for (i = 0; i < len; i++, b++)
+		sum += *b;
+
+	return sum;
+}
+
+static bool trx_is_active_image(struct mtd_info *mtd) {
+	struct device_node *np = mtd_get_of_node(mtd);
+	struct device_node *np_bi = of_parse_phandle(np, "openwrt,trx-bootinfo", 0);
+	struct mtd_info *romfile;
+	struct boot_info bi;
+	int ret;
+	uint32_t bootnum, active;
+	uint8_t csum;
+
+	if (!np_bi)
+		return false;
+
+	ret = of_property_read_u32(np, "openwrt,trx-bootnum", &bootnum);
+	if (ret)
+		return false;
+
+	romfile = of_get_mtd_device_by_node(np_bi);
+	of_node_put(np_bi);
+	if (IS_ERR(romfile))
+		return false;
+
+	ret = trx_read(romfile, &bi, sizeof(bi));
+	if (ret)
+		return false;
+
+	csum = bi.csum;
+	bi.csum = 0;
+	if (trx_csum(&bi, sizeof(bi)) != csum) {
+		pr_warn("no valid bootinfo checksum found in \"%s\"\n", romfile->name);
+		active = 0;
+	} else {
+		active = (bi.image[1].active && bi.image[1].valid) ? 1 : 0;
+	}
+
+	return active == bootnum;
+}
+
+static int mtdsplit_parse_trx(struct mtd_info *mtd,
+			      const struct mtd_partition **pparts,
+			      struct mtd_part_parser_data *data) {
 	struct mtd_partition *parts;
 	struct trx_header hdr;
-	int nr_parts;
-	size_t offset;
-	size_t trx_offset;
-	size_t trx_size = 0;
-	size_t rootfs_offset;
-	size_t rootfs_size = 0;
 	int ret;
 
-	nr_parts = 2;
-	parts = kcalloc(nr_parts, sizeof(*parts), GFP_KERNEL);
+	ret = trx_read(mtd, &hdr, sizeof(hdr));
+	if (ret)
+		return ret;
+
+	if (hdr.magic != TRX_MAGIC) {
+		pr_err("no valid trx header found in \"%s\"\n", mtd->name);
+		return -ENOENT;
+	}
+
+	if (hdr.header_len != sizeof(hdr)) {
+		pr_err("invalid trx header found in \"%s\"\n", mtd->name);
+		return -EINVAL;
+	}
+
+	if (hdr.total_len > mtd->size) {
+		pr_err("trx image exceeds MTD device \"%s\"\n", mtd->name);
+		return -EINVAL;
+	}
+
+	if (hdr.total_len == 0) {
+		pr_err("no trx header found in \"%s\"\n", mtd->name);
+		return -EINVAL;
+	}
+
+	if (hdr.rootfs_len == 0) {
+		pr_err("no rootfs found in \"%s\"\n", mtd->name);
+		return -ENOENT;
+	}
+
+	parts = kcalloc(2, sizeof(*parts), GFP_KERNEL);
 	if (!parts)
 		return -ENOMEM;
 
-	/* find trx image on erase block boundaries */
-	for (offset = 0; offset < master->size; offset += master->erasesize) {
-		trx_size = 0;
+	parts[0].name = devm_kasprintf(&mtd->dev, GFP_KERNEL, "%s_%s",
+				       mtd->name, KERNEL_PART_NAME);
+	parts[0].offset = sizeof(hdr);
+	parts[0].size = hdr.kernel_len;
 
-		ret = read_trx_header(master, offset, &hdr);
-		if (ret)
-			continue;
-
-		if (hdr.magic != cpu_to_le32(TRX_MAGIC)) {
-			pr_debug("no valid trx header found in \"%s\" at offset %llx\n",
-				 master->name, (unsigned long long) offset);
-			continue;
-		}
-
-		trx_size = le32_to_cpu(hdr.len);
-		if ((offset + trx_size) > master->size) {
-			pr_debug("trx image exceeds MTD device \"%s\"\n",
-				 master->name);
-			continue;
-		}
-		break;
-	}
-
-	if (trx_size == 0) {
-		pr_debug("no trx header found in \"%s\"\n", master->name);
-		ret = -ENOENT;
-		goto err;
-	}
-
-	trx_offset = offset + hdr.offset[0];
-	rootfs_offset = offset + hdr.offset[1];
-	rootfs_size = master->size - rootfs_offset;
-	trx_size = rootfs_offset - trx_offset;
-
-	if (rootfs_size == 0) {
-		pr_debug("no rootfs found in \"%s\"\n", master->name);
-		ret = -ENOENT;
-		goto err;
-	}
-
-	parts[0].name = KERNEL_PART_NAME;
-	parts[0].offset = trx_offset;
-	parts[0].size = trx_size;
-
-	parts[1].name = ROOTFS_PART_NAME;
-	parts[1].offset = rootfs_offset;
-	parts[1].size = rootfs_size;
+	parts[1].name =  devm_kasprintf(&mtd->dev, GFP_KERNEL, "%s_%s",
+				       mtd->name, ROOTFS_PART_NAME);
+	parts[1].offset = sizeof(hdr) + hdr.kernel_len;
+	parts[1].size = hdr.rootfs_len;
 
 	*pparts = parts;
-	return nr_parts;
 
-err:
-	kfree(parts);
-	return ret;
+	if (trx_is_active_image(mtd)) {
+		pr_info("setting mtd%d (%s) as root device\n", mtd->index, mtd->name);
+		ROOT_DEV = MKDEV(MTD_BLOCK_MAJOR, mtd->index);
+	}
+
+	return 2;
 }
 
 static const struct of_device_id trx_parser_of_match_table[] = {
-	{ .compatible = "openwrt,trx" },
+	{ .compatible = "openwrt,trx-v2" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, trx_parser_of_match_table);
