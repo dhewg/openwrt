@@ -30,7 +30,7 @@ platform_copy_config() {
 
 	if export_partdevice_by_name partdev "bootfs"; then
 		v "Storing the configuration on /dev/$partdev"
-		mount -o rw,noatime "/dev/$partdev" /mnt
+		mount -t vfat -o rw,noatime "/dev/$partdev" /mnt
 		cp -af "$UPGRADE_BACKUP" "/mnt/$BACKUP_FILE"
 		umount /mnt
 	else
